@@ -23,6 +23,7 @@ from typing import Any, Literal
 import aiohttp
 from loguru import logger
 from pipecat.frames.frames import (
+    EndFrame,
     Frame,
     InterimTranscriptionFrame,
     ProposedUserStartedSpeakingFrame,
@@ -50,6 +51,8 @@ AIRCAPS_LIVE_TTFS_P99 = 0.25
 
 # The model takes 16 kHz mono PCM16; other input rates are resampled to it.
 _SAMPLE_RATE = 16000
+_SQUARE_KIOSK_MODEL = "aircaps-streaming-preview"
+_FOCUS_MODEL = "aircaps-focus-preview"
 
 # The server closes a session that sends nothing for 45 seconds (for example
 # while the STT is muted), so an idle connection is pinged before then.
@@ -91,6 +94,7 @@ class AirCapsLiveSTTSettings(STTSettings):
 
     Parameters:
         model: The AirCaps AI model id. Defaults to ``"aircaps-live-1"``.
+            Use ``"aircaps-streaming-preview"`` for Square kiosk.
         language: Transcription language. AirCaps Live 1 transcribes English.
         end_of_turn_mode: How the model trades speed for certainty when it
             detects the end of a turn: ``"min_latency"``, ``"balanced"`` (the
@@ -105,6 +109,12 @@ class AirCapsLiveSTTSettings(STTSettings):
             5000 ms, or 0 for no limit (modes: 2560).
         vad_threshold: How sure the model's voice detector must be that it
             hears speech, 0.3 to 0.9.
+        keyterms: Vocabulary phrases for Square kiosk (up to 50) or Focus
+            (up to 40).
+        return_all_speakers: Stream all speaker utterances from Focus. Requires
+            Focus with model end-of-turn detection disabled.
+        final_delay_ms: Square kiosk's optional 0 or 1000 ms delay after an
+            automatic end-of-turn decision. Set only with ``end_of_turn=True``.
     """
 
     end_of_turn_mode: Literal["min_latency", "balanced", "max_accuracy"] | NotGiven = field(
@@ -114,6 +124,9 @@ class AirCapsLiveSTTSettings(STTSettings):
     min_turn_silence_ms: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     max_turn_silence_ms: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     vad_threshold: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    keyterms: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    return_all_speakers: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    final_delay_ms: Literal[0, 1000] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class AirCapsLiveSTTService(WebsocketSTTService):
@@ -180,6 +193,9 @@ class AirCapsLiveSTTService(WebsocketSTTService):
             min_turn_silence_ms=None,
             max_turn_silence_ms=None,
             vad_threshold=None,
+            keyterms=None,
+            return_all_speakers=False,
+            final_delay_ms=None,
         )
         if settings is not None:
             default_settings.apply_update(settings)
@@ -207,6 +223,12 @@ class AirCapsLiveSTTService(WebsocketSTTService):
         # The last interim pushed: an unchanged repeat is not pushed again.
         self._last_interim = ""
         self._missed_speech_task: asyncio.Task | None = None
+        self._finished = asyncio.Event()
+        self._finish_sent = False
+
+    @property
+    def _focus_all_speakers(self) -> bool:
+        return self._settings.model == _FOCUS_MODEL and self._settings.return_all_speakers is True
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -273,9 +295,24 @@ class AirCapsLiveSTTService(WebsocketSTTService):
             # The next words start a new turn: propose its start, or Pipecat never
             # opens it and drops what the user says next.
             self._in_turn = False
-        if isinstance(frame, VADUserStoppedSpeakingFrame) and not self._end_of_turn:
+        if (
+            isinstance(frame, VADUserStoppedSpeakingFrame)
+            and not self._end_of_turn
+            and self._settings.model != _FOCUS_MODEL
+        ):
             await self._cancel_missed_speech_timer()
             await self._finalize()
+
+    async def stop(self, frame: EndFrame):
+        """Drain final speaker segments when the Pipecat pipeline ends."""
+        if self._focus_all_speakers and self._is_open():
+            self._finish_sent = True
+            await self._send_json({"type": "finish"})
+            try:
+                await asyncio.wait_for(self._finished.wait(), 8.0)
+            except TimeoutError:
+                logger.warning(f"{self}: timed out draining Focus speaker segments")
+        await super().stop(frame)
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Send audio to AirCaps.
@@ -333,7 +370,7 @@ class AirCapsLiveSTTService(WebsocketSTTService):
         if self._is_open():
             return
         try:
-            logger.debug("Connecting to AirCaps Live 1 STT")
+            logger.debug(f"Connecting to {self._settings.model}")
             url = await self._websocket_url()
             websocket = await self._websocket_connect(
                 url, additional_headers={"Authorization": f"Bearer {self._api_key}"}
@@ -346,8 +383,11 @@ class AirCapsLiveSTTService(WebsocketSTTService):
             self._text = ""
             self._final_length = 0
             self._last_interim = ""
+            self._speakers.clear()
+            self._finished.clear()
+            self._finish_sent = False
             self._websocket = websocket
-            logger.info(f"{self}: Connected to AirCaps Live 1 STT")
+            logger.info(f"{self}: Connected to {self._settings.model}")
             await self._call_event_handler("on_connected")
         except Exception as e:
             self._websocket = None
@@ -358,7 +398,8 @@ class AirCapsLiveSTTService(WebsocketSTTService):
         try:
             if websocket and websocket.state is State.OPEN:
                 logger.debug(f"{self}: Disconnecting from AirCaps Live 1 STT")
-                await websocket.send(json.dumps({"type": "finish"}))
+                if not self._finish_sent:
+                    await websocket.send(json.dumps({"type": "finish"}))
                 await websocket.close()
         except Exception as e:
             await self.push_error(error_msg=f"Error closing websocket: {e}", exception=e)
@@ -399,17 +440,42 @@ class AirCapsLiveSTTService(WebsocketSTTService):
             "sample_rate": _SAMPLE_RATE,
             "channels": 1,
         }
+        if self._settings.return_all_speakers and not self._focus_all_speakers:
+            raise ValueError("return_all_speakers requires the Focus preview model")
+        if self._focus_all_speakers and self._end_of_turn:
+            raise ValueError("Focus all-speaker mode uses Pipecat turn detection")
         if self._end_of_turn:
-            start.update(end_of_turn=True, end_of_turn_mode=self._settings.end_of_turn_mode)
+            start["end_of_turn"] = True
+            if self._settings.model != _FOCUS_MODEL:
+                start["end_of_turn_mode"] = self._settings.end_of_turn_mode
             for name in _END_OF_TURN_OVERRIDES:
                 value = getattr(self._settings, name)
-                if is_given(value) and value is not None:
+                if (
+                    is_given(value)
+                    and value is not None
+                    and (self._settings.model != _FOCUS_MODEL or name == "min_turn_silence_ms")
+                ):
                     start[name] = value
+        if self._settings.model == _SQUARE_KIOSK_MODEL:
+            # Kiosk defaults to automatic end-of-turn if the field is omitted.
+            # Send False explicitly when Pipecat VAD should decide when to finalize.
+            start["end_of_turn"] = self._end_of_turn
+            if self._end_of_turn and self._settings.final_delay_ms is not None:
+                start["final_delay_ms"] = self._settings.final_delay_ms
+        if self._settings.model in (_SQUARE_KIOSK_MODEL, _FOCUS_MODEL) and self._settings.keyterms:
+            start["custom_vocabulary_enabled"] = True
+            start["custom_vocabulary"] = [{"text": term} for term in self._settings.keyterms]
+        if self._focus_all_speakers:
+            start["return_all_speakers"] = True
         await websocket.send(json.dumps(start))
         async with asyncio.timeout(_READY_TIMEOUT):
             async for message in websocket:
                 data = json.loads(message)
                 if data.get("type") == "ready":
+                    if self._focus_all_speakers and data.get("return_all_speakers") is not True:
+                        raise ConnectionError(
+                            "Focus endpoint did not enable all-speaker transcripts"
+                        )
                     return
                 if data.get("type") == "error":
                     raise ConnectionError(f"{data.get('code')}: {data.get('message')}")
@@ -440,7 +506,7 @@ class AirCapsLiveSTTService(WebsocketSTTService):
 
     async def _finalize(self):
         """Ask for the final transcript of everything heard so far."""
-        if self._is_open():
+        if self._settings.model != _FOCUS_MODEL and self._is_open():
             self.request_finalize()
             await self._send_json({"type": "finalize"})
 
@@ -484,7 +550,12 @@ class AirCapsLiveSTTService(WebsocketSTTService):
     async def _process_message(self, data: dict):
         kind = data.get("type")
         if kind == "transcript":
-            await self._on_transcript(data)
+            if self._focus_all_speakers:
+                await self._on_speaker_utterances(data)
+            else:
+                await self._on_transcript(data)
+        elif kind == "finished":
+            self._finished.set()
         elif kind == "error":
             await self.push_error(
                 error_msg=f"AirCaps AI error {data.get('code')}: {data.get('message')}"
@@ -492,6 +563,38 @@ class AirCapsLiveSTTService(WebsocketSTTService):
         elif kind == "session_limit":
             # The server ends the session next; the receive loop reconnects.
             logger.warning(f"{self}: {data.get('message')}")
+
+    async def _on_speaker_utterances(self, data: dict):
+        for utterance in data.get("utterances", []):
+            text = utterance.get("text", "").strip()
+            if not text:
+                continue
+            speaker = self._speaker(utterance.get("speaker"))
+            if utterance.get("is_final"):
+                await self.emit_stt_usage_metrics()
+                await self.push_frame(
+                    TranscriptionFrame(
+                        text,
+                        self._user_id,
+                        time_now_iso8601(),
+                        Language.EN,
+                        result=utterance,
+                        finalized=True,
+                        speaker=speaker,
+                    )
+                )
+                await self._handle_transcription(text, True, Language.EN)
+            else:
+                await self.push_frame(
+                    InterimTranscriptionFrame(
+                        text,
+                        self._user_id,
+                        time_now_iso8601(),
+                        Language.EN,
+                        result=utterance,
+                        speaker=speaker,
+                    )
+                )
 
     @traced_stt
     async def _handle_transcription(

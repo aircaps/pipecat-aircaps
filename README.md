@@ -113,6 +113,51 @@ All of them can be changed with `STTUpdateSettingsFrame`; the session reopens to
 
 Not supported by AirCaps Live 1: languages other than English, key terms, speaker labels.
 
+## Square kiosk preview
+
+Use an AirCaps API key with access to `aircaps-streaming-preview`. Use the same
+pipeline as above and configure the STT service as follows:
+
+```python
+stt = AirCapsLiveSTTService(
+    api_key=os.environ["AIRCAPS_API_KEY"],
+    end_of_turn=True,
+    settings=AirCapsLiveSTTService.Settings(
+        model="aircaps-streaming-preview",
+        keyterms=["bulgogi", "Jarritos"],
+        final_delay_ms=1000,
+    ),
+)
+```
+
+The service discovers the kiosk WebSocket on connect. Pipecat follows the
+model's turn events and gets the finalized text before it closes the user
+turn. Use `final_delay_ms=0` for immediate automatic finals, or use
+`end_of_turn=False` with a Pipecat VAD analyzer to send `finalize` when the
+user stops speaking. The kiosk accepts up to 50 keyword phrases. The
+standard kiosk preview returns a single transcript.
+
+## Focus preview with all speakers
+
+Use an API key with access to `aircaps-focus-preview`.
+
+```python
+stt = AirCapsLiveSTTService(
+    api_key=os.environ["AIRCAPS_API_KEY"],
+    settings=AirCapsLiveSTTService.Settings(
+        model="aircaps-focus-preview",
+        return_all_speakers=True,
+        keyterms=["bulgogi", "Jarritos"],
+    ),
+)
+```
+
+Focus accepts up to 40 keyword phrases. Pipecat can use its own VAD and turn
+analyzer. Focus finalizes speaker segments on its own. Each utterance frame
+carries the Pipecat speaker label and the original utterance with audio
+timestamps in `result`. The service drains final segments when the pipeline
+ends.
+
 ## Running the example
 
 [`examples/voice-agent.py`](examples/voice-agent.py) is Pipecat's standard voice agent (OpenAI LLM, Cartesia voice)

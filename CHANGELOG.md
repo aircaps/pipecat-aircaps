@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Support for the Square kiosk preview model, with keyword phrases and optional delayed automatic finals.
+- Focus preview all-speaker transcripts with Pipecat speaker labels and keyword phrases.
+
 ## [0.1.1] - 2026-11-20
 
 ### Changed

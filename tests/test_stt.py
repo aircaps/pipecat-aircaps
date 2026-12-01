@@ -44,8 +44,17 @@ class FakeAirCaps:
     audio, with a final carrying ``end_of_turn``.
     """
 
-    def __init__(self, turns, *, lookup_status=200, end_session_after_turn=None, cut_after=None):
+    def __init__(
+        self,
+        turns,
+        *,
+        lookup_status=200,
+        end_session_after_turn=None,
+        cut_after=None,
+        model="aircaps-live-1",
+    ):
         self.turns = list(turns)
+        self.model = model
         self.lookup_status = lookup_status
         self.end_session_after_turn = end_session_after_turn
         self.cut_after = cut_after  # close the session after this many audio bytes
@@ -69,12 +78,12 @@ class FakeAirCaps:
 
     async def _lookup(self, request):
         assert request.headers["Authorization"] == f"Bearer {KEY}"
-        assert request.query["model"] == "aircaps-live-1"
+        assert request.query["model"] == self.model
         if self.lookup_status != 200:
             error = {"code": "model_access_denied", "message": "No access to this model."}
             return web.json_response({"error": error}, status=self.lookup_status)
         return web.json_response(
-            {"websocket_url": f"ws://127.0.0.1:{self.port}/v1/realtime", "model": "aircaps-live-1"}
+            {"websocket_url": f"ws://127.0.0.1:{self.port}/v1/realtime", "model": self.model}
         )
 
     async def _session(self, request):
@@ -115,7 +124,16 @@ class FakeAirCaps:
                 if data["type"] == "start":
                     session["start"] = data
                     await ws.send_json({"type": "provider_status", "status": "connecting"})
-                    await ws.send_json({"type": "ready"})
+                    await ws.send_json(
+                        {
+                            "type": "ready",
+                            **(
+                                {"return_all_speakers": True}
+                                if data.get("return_all_speakers")
+                                else {}
+                            ),
+                        }
+                    )
                     continue
                 session["controls"].append(data["type"])
                 if data["type"] == "finalize" and self.turns:
@@ -127,6 +145,20 @@ class FakeAirCaps:
                         await ws.send_json({"type": "session_limit", "message": "limit"})
                         await ws.close()
                 elif data["type"] == "finish":
+                    if session["start"].get("return_all_speakers"):
+                        utterances = [
+                            {
+                                "speaker": f"speaker_{i}",
+                                "start": float(i),
+                                "end": float(i + 1),
+                                "text": phrase,
+                                "is_final": True,
+                            }
+                            for i, phrase in enumerate(self.turns)
+                        ]
+                        await ws.send_json(
+                            {**_transcript(" ".join(self.turns), True), "utterances": utterances}
+                        )
                     await ws.send_json({"type": "finished"})
                     await ws.close()
         return ws
@@ -492,3 +524,71 @@ async def test_end_of_turn_words_follow_the_turn_start():
         "Book a",
         "Book a table for two.",
     ]
+
+
+async def test_kiosk_vad_finalize_and_keyterms():
+    model = "aircaps-streaming-preview"
+    async with FakeAirCaps(["Chicken burger, please."], model=model) as fake:
+        stt = AirCapsLiveSTTService(
+            api_key=KEY,
+            base_url=fake.base_url,
+            settings=AirCapsLiveSTTService.Settings(model=model, keyterms=["chicken burger"]),
+        )
+        down, _ = await run_test(stt, frames_to_send=_turn())
+
+    [session] = fake.sessions
+    assert session["start"]["model"] == model
+    assert session["start"]["end_of_turn"] is False
+    assert session["start"]["custom_vocabulary_enabled"] is True
+    assert session["start"]["custom_vocabulary"] == [{"text": "chicken burger"}]
+    assert "final_delay_ms" not in session["start"]
+    assert "finalize" in session["controls"]
+    assert _texts(down, TranscriptionFrame) == ["Chicken burger, please."]
+
+
+async def test_kiosk_automatic_turn_and_final_delay():
+    model = "aircaps-streaming-preview"
+    async with FakeAirCaps(["Chicken burger, please."], model=model) as fake:
+        stt = AirCapsLiveSTTService(
+            api_key=KEY,
+            base_url=fake.base_url,
+            end_of_turn=True,
+            settings=AirCapsLiveSTTService.Settings(model=model, final_delay_ms=1000),
+        )
+        pipeline, timeline = _with_turns(stt)
+        await run_test(pipeline, frames_to_send=[*_speech(seconds=0.3), SleepFrame(0.3)])
+
+    [session] = fake.sessions
+    assert session["start"]["end_of_turn"] is True
+    assert session["start"]["final_delay_ms"] == 1000
+    assert "finalize" not in session["controls"]
+    assert _turn_events(timeline)[-2:] == [
+        ("TranscriptionFrame", "Chicken burger, please."),
+        ("ProposedUserStoppedSpeakingFrame", None),
+    ]
+
+
+async def test_focus_speakers_vocabulary_and_graceful_finish():
+    model = "aircaps-focus-preview"
+    async with FakeAirCaps(["Bulgogi, please.", "Could I have a Jarritos?"], model=model) as fake:
+        stt = AirCapsLiveSTTService(
+            api_key=KEY,
+            base_url=fake.base_url,
+            settings=AirCapsLiveSTTService.Settings(
+                model=model, return_all_speakers=True, keyterms=["bulgogi", "Jarritos"]
+            ),
+        )
+        down, _ = await run_test(stt, frames_to_send=_turn())
+
+    [session] = fake.sessions
+    assert session["start"]["return_all_speakers"]
+    assert session["start"]["custom_vocabulary"] == [{"text": "bulgogi"}, {"text": "Jarritos"}]
+    assert session["controls"].count("finish") == 1
+    assert "finalize" not in session["controls"]
+    frames = [frame for frame in down if type(frame) is TranscriptionFrame]
+    assert [(f.speaker.label, f.text) for f in frames] == [
+        ("speaker_0", "Bulgogi, please."),
+        ("speaker_1", "Could I have a Jarritos?"),
+    ]
+    assert all(f.finalized for f in frames)
+    assert [f.result["start"] for f in frames] == [0.0, 1.0]

@@ -1,6 +1,6 @@
 [project]
 name = "pipecat-aircaps-focus"
-version = "0.1.1"
+version = "0.1.2"
 description = "AirCaps focus WebSocket STT integration for Pipecat"
 requires-python = ">=3.11"
 classifiers = ["Private :: Do Not Upload"]

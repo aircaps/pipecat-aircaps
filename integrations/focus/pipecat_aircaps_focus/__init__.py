@@ -1,4 +1,4 @@
-"""Private Pipecat integration for all-speaker AirCaps Focus."""
+"""Private Pipecat integration for target-speaker AirCaps Focus."""
 
 import asyncio
 import json
@@ -42,14 +42,14 @@ def _keyterms(value):
 
 
 class AirCapsFocusSTTService(SpeakerFrames, KeytermUpdates, AirCapsLiveSTTService):
-    """Focus preview with a Pipecat frame for each diarized utterance."""
+    """Focus preview with native target-speaker interim and final transcripts."""
 
     Settings = FocusSettings
 
     def __init__(self, *, settings=None, end_of_turn=False, ttfs_p99_latency=None, **kwargs):
         """Create the model-specific Pipecat service."""
         if end_of_turn:
-            raise ValueError("Focus all-speaker mode uses Pipecat turn detection")
+            raise ValueError("This Focus adapter uses Pipecat turn detection")
         options = self.Settings(model=_MODEL, keyterms=None, latency_mode="high_accuracy")
         if settings is not None:
             options.apply_update(settings)
@@ -81,7 +81,6 @@ class AirCapsFocusSTTService(SpeakerFrames, KeytermUpdates, AirCapsLiveSTTServic
             "sample_rate": 16000,
             "channels": 1,
             "language": "en",
-            "return_all_speakers": True,
             "latency_mode": self._settings.latency_mode,
         }
         if self._settings.keyterms:
@@ -95,11 +94,20 @@ class AirCapsFocusSTTService(SpeakerFrames, KeytermUpdates, AirCapsLiveSTTServic
                 data = json.loads(message)
                 if data.get("type") == "ready":
                     self._updates_supported = data.get("supports_vocabulary_updates") is True
-                    if data.get("return_all_speakers") is not True:
-                        raise ConnectionError("Focus did not enable all-speaker transcripts")
                     self._speaker_finished.clear()
                     self._speakers.clear()
                     return
                 if data.get("type") == "error":
                     raise ConnectionError(f"{data.get('code')}: {data.get('message')}")
         raise ConnectionError("Focus connection closed before ready")
+
+    async def _process_message(self, data):
+        if data.get("type") == "transcript":
+            await self._on_transcript(data)
+            return
+        await super()._process_message(data)
+
+    async def _push_final(self, turn, data, finalized=False):
+        await super()._push_final(
+            turn, data, finalized=finalized or bool(data and data.get("is_final"))
+        )

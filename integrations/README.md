@@ -5,7 +5,7 @@ Install the wheel for your model with pip. Each uses Pipecat 1.16.0 and pipecat-
 | Model | Import | Service | Maximum terms |
 | --- | --- | --- | ---: |
 | A5S Streaming v1 (English) | pipecat_aircaps_streaming_v1 | AirCapsStreamingV1STTService | 40 |
-| Focus (all speaker tracks) | pipecat_aircaps_focus | AirCapsFocusSTTService | 40 |
+| Focus (target speaker) | pipecat_aircaps_focus | AirCapsFocusSTTService | 40 |
 | Kiosk-1 | pipecat_aircaps_preview | AirCapsStreamingPreviewSTTService | 50 |
 
 Configure the initial list when constructing the service. While its session is open, replace the whole list with the same method on each service.

@@ -15,10 +15,15 @@ async def exercise(service):
 
     async def server(ws):
         start = json.loads(await ws.recv())
+        assert "return_all_speakers" not in start
         assert start["custom_vocabulary"] == [{"text": "soup"}]
         await ws.send(
             json.dumps(
-                dict(type="ready", supports_vocabulary_updates=True, return_all_speakers=True)
+                dict(
+                    type="ready",
+                    supports_vocabulary_updates=True,
+                    diarization=start.get("diarization", False),
+                )
             )
         )
         async for message in ws:

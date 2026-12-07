@@ -1,6 +1,6 @@
 [project]
 name = "pipecat-aircaps"
-version = "0.1.1"
+version = "0.1.2"
 description = "AirCaps Live 1 speech-to-text from AirCaps AI for Pipecat voice agents"
 readme = "README.md"
 license = "BSD-2-Clause"

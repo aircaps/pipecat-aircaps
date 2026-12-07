@@ -207,6 +207,7 @@ class AirCapsLiveSTTService(WebsocketSTTService):
         # The last interim pushed: an unchanged repeat is not pushed again.
         self._last_interim = ""
         self._missed_speech_task: asyncio.Task | None = None
+        self._received_nonzero_audio = False
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -286,6 +287,16 @@ class AirCapsLiveSTTService(WebsocketSTTService):
         Yields:
             None, as transcripts arrive on the WebSocket.
         """
+        # Transports can buffer generated silence while the connection opens,
+        # then deliver it in a burst that exceeds the API's real-time limit.
+        # Skip only leading all-zero frames. Preserve the whole first nonzero
+        # frame and every subsequent frame, including silence used for turn ends.
+        if not self._received_nonzero_audio:
+            if not any(audio):
+                yield None
+                return
+            self._received_nonzero_audio = True
+
         # The receive loop reconnects a dropped socket; audio arriving
         # meanwhile is dropped.
         if self._is_open():

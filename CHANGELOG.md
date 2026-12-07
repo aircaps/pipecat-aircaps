@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-07
+
+### Fixed
+
+- Skip leading all-zero PCM frames buffered while the service starts, preventing a startup-silence burst from
+  exceeding the real-time API limit. The first frame containing nonzero audio and every later frame, including
+  silence needed for finalization and turn detection, are forwarded unchanged. This works directly from the
+  package, including in Pipecat's STT benchmark, without a benchmark-specific subclass.
+
 ## [0.1.1] - 2026-11-20
 
 ### Changed
@@ -33,6 +42,7 @@ All notable changes to this project are documented here. The format follows
 
 Tested with Pipecat v1.16.0.
 
-[Unreleased]: https://github.com/aircaps/pipecat-aircaps/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/aircaps/pipecat-aircaps/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/aircaps/pipecat-aircaps/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/aircaps/pipecat-aircaps/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/aircaps/pipecat-aircaps/releases/tag/v0.1.0

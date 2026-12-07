@@ -9,6 +9,8 @@
 import asyncio
 import json
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from aiohttp import WSMsgType, web
 from pipecat.frames.frames import (
@@ -160,6 +162,34 @@ def _turn(sample_rate=16000):
 
 def _texts(frames, kind):
     return [f.text for f in frames if type(f) is kind]
+
+
+async def test_only_leading_digital_silence_is_skipped(monkeypatch):
+    stt = AirCapsLiveSTTService(api_key=KEY)
+    socket = SimpleNamespace(send=AsyncMock())
+    stt._websocket = socket
+    monkeypatch.setattr(stt, "_is_open", lambda: True)
+    chunks = [
+        b"\x00" * 1280,
+        b"\x00" * 1280,
+        b"\x00\x00\x01\x00",
+        b"\x00" * 1280,
+        b"\x02\x00",
+    ]
+    for chunk in chunks:
+        async for _ in stt.run_stt(chunk):
+            pass
+    assert [call.args[0] for call in socket.send.await_args_list] == chunks[2:]
+
+
+async def test_buffered_startup_silence_preserves_transcript_and_finalization():
+    async with FakeAirCaps(["Hello there."]) as fake:
+        stt = AirCapsLiveSTTService(api_key=KEY, base_url=fake.base_url)
+        silence = InputAudioRawFrame(audio=b"\x00" * 640, sample_rate=16000, num_channels=1)
+        down, _ = await run_test(stt, frames_to_send=[silence, silence, *_turn()])
+    assert _texts(down, TranscriptionFrame) == ["Hello there."]
+    assert all(f.finalized for f in down if type(f) is TranscriptionFrame)
+    assert "finalize" in fake.sessions[0]["controls"]
 
 
 async def test_turns_become_one_final_each():

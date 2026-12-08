@@ -120,7 +120,7 @@ from pipecat.transcriptions.language import Language
 stt = AirCapsLiveSTTService(
     api_key=os.environ["AIRCAPS_API_KEY"],
     settings=AirCapsLiveSTTService.Settings(
-        language=Language.ES,                 # or None to detect the language
+        language=Language.ES,  # or None to detect the language
         keyterms=["tostadas", "café con leche"],
     ),
 )

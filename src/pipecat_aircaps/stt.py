@@ -89,6 +89,12 @@ _TURN_START_WAIT = 0.5
 # How long to wait for the session to be ready after connecting.
 _READY_TIMEOUT = 15.0
 
+# New settings open a new session. The open one first transcribes the audio it
+# has heard: the server answers each ``finalize`` with one final, in order,
+# usually within a quarter of a second; a reconnect waits up to this long for
+# the answers still due (see _do_reconnect).
+_SWITCH_FINAL_WAIT = 1.0
+
 
 class _LookupError(ConnectionError):
     """The endpoint lookup was refused; ``status`` lets Pipecat classify why."""
@@ -325,6 +331,14 @@ class AirCapsLiveSTTService(WebsocketSTTService):
         # With automatic detection: the language of the latest final, for the
         # frames that follow it until the next final says otherwise.
         self._detected_language: Language | None = None
+        # The language the open session started with: its transcripts keep it
+        # while new settings wait for the next session.
+        self._session_language = self._language_code(self._settings)
+        # ``finalize`` messages sent on the open session and not answered yet.
+        self._finals_due = 0
+        self._finals_answered = asyncio.Event()
+        # A finalize asked for while a new session opens, sent once it has the audio.
+        self._finalize_after_reconnect = False
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -445,6 +459,32 @@ class AirCapsLiveSTTService(WebsocketSTTService):
             await self._request_reconnect()
         return changed
 
+    async def _reconnect(self):
+        """Open a session with new settings; a finalize asked for meanwhile follows the audio."""
+        self._finalize_after_reconnect = False
+        await super()._reconnect()
+        if self._finalize_after_reconnect:
+            self._finalize_after_reconnect = False
+            await self._finalize()
+
+    async def _do_reconnect(self):
+        """Open a session with new settings.
+
+        The open session first transcribes the audio it has heard: every
+        ``finalize`` sent on it gets its final (waited for up to
+        ``_SWITCH_FINAL_WAIT``). Pipecat holds the audio that arrives meanwhile
+        and sends it to the new session.
+        """
+        if self._is_open():
+            self._finals_due += 1
+            self._finals_answered.clear()
+            await self._send_json({"type": "finalize"})
+            try:
+                await asyncio.wait_for(self._finals_answered.wait(), _SWITCH_FINAL_WAIT)
+            except TimeoutError:
+                logger.debug(f"{self}: no final before the new session; closing the old one")
+        await super()._do_reconnect()
+
     async def _connect(self):
         await self._connect_websocket()
 
@@ -468,20 +508,29 @@ class AirCapsLiveSTTService(WebsocketSTTService):
     async def _connect_websocket(self):
         if self._is_open():
             return
+        # The settings as they are now, for both the lookup and the start
+        # message: a change from here on is for the next session.
+        settings = copy.deepcopy(self._settings)
+        language = self._language_code(settings)
         try:
             logger.debug("Connecting to AirCaps Live 1 STT")
-            url = await self._websocket_url()
+            url = await self._websocket_url(settings)
             websocket = await self._websocket_connect(
                 url, additional_headers={"Authorization": f"Bearer {self._api_key}"}
             )
             try:
-                await self._start_session(websocket)
+                await self._start_session(websocket, settings)
             except BaseException:
                 await websocket.close()
                 raise
             self._text = ""
             self._final_length = 0
             self._last_interim = ""
+            if language != self._session_language:
+                self._detected_language = None
+            self._session_language = language
+            self._finals_due = 0
+            self._finals_answered.set()
             self._websocket = websocket
             logger.info(f"{self}: Connected to AirCaps Live 1 STT")
             await self._call_event_handler("on_connected")
@@ -504,14 +553,14 @@ class AirCapsLiveSTTService(WebsocketSTTService):
                 self._websocket = None
             await self._call_event_handler("on_disconnected")
 
-    async def _websocket_url(self) -> str:
+    async def _websocket_url(self, settings: STTSettings) -> str:
         """Ask the AirCaps AI API where to open this model's WebSocket."""
         async with aiohttp.ClientSession() as session:
             async with session.get(
                 f"{self._base_url}/v1/realtime/endpoint",
                 # The lookup and the session must name the same language: it
                 # decides which engine (English or multilingual) answers.
-                params={"model": str(self._settings.model), "language": self._language_code()},
+                params={"model": str(settings.model), "language": self._language_code(settings)},
                 headers={"Authorization": f"Bearer {self._api_key}"},
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as response:
@@ -528,21 +577,23 @@ class AirCapsLiveSTTService(WebsocketSTTService):
                     )
                 return body["websocket_url"]
 
-    def _setting(self, name: str) -> Any:
-        value = getattr(self._settings, name)
+    @staticmethod
+    def _setting(settings: STTSettings, name: str) -> Any:
+        value = getattr(settings, name)
         return value if is_given(value) else None
 
-    def _language_code(self) -> str:
-        language = self._settings.language
+    @staticmethod
+    def _language_code(settings: STTSettings) -> str:
+        language = settings.language
         return language_code(language if is_given(language) else Language.EN)
 
     def _transcript_language(self, data: dict | None) -> Language | None:
         """The language to report on a transcript.
 
-        The session's language; with automatic detection, the latest final's
-        (most of its tokens' labels), None until a final says.
+        The open session's language; with automatic detection, the latest
+        final's (most of its tokens' labels), None until a final says.
         """
-        code = self._language_code()
+        code = self._session_language
         if code != "auto":
             return Language(code)
         if data is not None and data.get("is_final"):
@@ -551,27 +602,27 @@ class AirCapsLiveSTTService(WebsocketSTTService):
             )
         return self._detected_language
 
-    async def _start_session(self, websocket):
+    async def _start_session(self, websocket, settings: STTSettings):
         """Send the start message and wait until the session is ready for audio."""
         start = {
             "type": "start",
-            "model": self._settings.model,
+            "model": settings.model,
             "encoding": "pcm_s16le",
             "sample_rate": _SAMPLE_RATE,
             "channels": 1,
-            "language": self._language_code(),
+            "language": self._language_code(settings),
         }
-        keyterms = clean_keyterms(self._setting("keyterms"))
+        keyterms = clean_keyterms(self._setting(settings, "keyterms"))
         if keyterms:
             start["keyterms"] = keyterms
-        if self._setting("smart_format"):
+        if self._setting(settings, "smart_format"):
             start["smart_format"] = True
-        if self._setting("background_suppression") is False:  # on unless turned off
+        if self._setting(settings, "background_suppression") is False:  # on unless turned off
             start["background_suppression"] = False
         if self._end_of_turn:
-            start.update(end_of_turn=True, end_of_turn_mode=self._settings.end_of_turn_mode)
+            start.update(end_of_turn=True, end_of_turn_mode=settings.end_of_turn_mode)
             for name in _END_OF_TURN_OVERRIDES:
-                value = getattr(self._settings, name)
+                value = getattr(settings, name)
                 if is_given(value) and value is not None:
                     start[name] = value
         await websocket.send(json.dumps(start))
@@ -609,8 +660,13 @@ class AirCapsLiveSTTService(WebsocketSTTService):
 
     async def _finalize(self):
         """Ask for the final transcript of everything heard so far."""
-        if self._is_open():
+        if self._reconnecting:
+            # The audio is held for the new session: ask it, once it has that audio.
+            self._finalize_after_reconnect = True
+        elif self._is_open():
             self.request_finalize()
+            self._finals_due += 1
+            self._finals_answered.clear()
             await self._send_json({"type": "finalize"})
 
     def _is_open(self) -> bool:
@@ -711,6 +767,11 @@ class AirCapsLiveSTTService(WebsocketSTTService):
 
         self._final_length = len(self._text)
         self._last_interim = ""
+        # A final answers the oldest finalize, unless the model ended the turn.
+        if data.get("reason", "manual") == "manual" and self._finals_due:
+            self._finals_due -= 1
+            if not self._finals_due:
+                self._finals_answered.set()
         await self._cancel_missed_speech_timer()
         if self._end_of_turn and data.get("end_of_turn"):
             # The model ended the turn: its final, then the turn's end.

@@ -45,7 +45,8 @@ class FakeAirCaps:
     """The endpoint lookup and a session that says one line per turn.
 
     Like the real service, every transcript event carries the session's whole
-    text, and a ``finalize`` makes everything so far final. With end of turn on
+    text, and each ``finalize`` gets one final: the next turn's words when audio
+    came since the last final, else the text so far. With end of turn on
     in the start message, the fake ends a turn itself once it has 0.2 s of
     audio, with a final carrying ``end_of_turn``.
     """
@@ -58,8 +59,10 @@ class FakeAirCaps:
         end_session_after_turn=None,
         cut_after=None,
         token_languages=None,
+        finalize_delay=0.0,
     ):
         self.turns = list(turns)
+        self.finalize_delay = finalize_delay  # how long each finalize waits for its final
         # one status for every lookup, or a list: one per lookup, then 200
         self.lookup_status = lookup_status
         self.lookups = []  # the query of each endpoint lookup
@@ -139,9 +142,11 @@ class FakeAirCaps:
                     await ws.send_json({"type": "ready"})
                     continue
                 session["controls"].append(data["type"])
-                if data["type"] == "finalize" and self.turns:
-                    turn = self.turns.pop(0)
-                    text = _join(text, turn)
+                if data["type"] == "finalize":
+                    await asyncio.sleep(self.finalize_delay)
+                    turn = self.turns.pop(0) if session["audio"] and self.turns else None
+                    if turn:
+                        text = _join(text, turn)
                     session["audio"] = 0
                     final = _transcript(text, True)
                     if turn in self.token_languages:
@@ -710,6 +715,65 @@ async def test_a_settings_update_opens_a_session_with_the_new_options():
     assert [s["start"]["language"] for s in fake.sessions] == ["en", "es"]
     assert [lookup["language"] for lookup in fake.lookups] == ["en", "es"]
     assert [f.language for f in down if type(f) is TranscriptionFrame] == [Language.EN, Language.ES]
+
+
+async def test_a_settings_change_keeps_what_the_old_session_heard():
+    # the change comes after words were sent, before VAD heard them: the old session
+    # transcribes them, labelled with its own language, before the new one opens
+    async with FakeAirCaps(["My code", "Es 1234."]) as fake:
+        stt = AirCapsLiveSTTService(api_key=KEY, base_url=fake.base_url)
+        update = STTUpdateSettingsFrame(delta=_settings(language=Language.ES))
+        down, _ = await run_test(
+            stt, frames_to_send=[*_speech(), SleepFrame(0.2), update, SleepFrame(0.5), *_turn()]
+        )
+
+    assert [s["start"]["language"] for s in fake.sessions] == ["en", "es"]
+    assert fake.sessions[0]["controls"] == ["finalize", "finish"]
+    finals = [(f.text, f.language) for f in down if type(f) is TranscriptionFrame]
+    assert finals == [("My code", Language.EN), ("Es 1234.", Language.ES)]
+
+
+async def test_a_settings_change_waits_for_every_final_it_asked_for():
+    # the end-of-speech finalize is answered late, after more words were sent: the old
+    # session closes only once both of its finals are in
+    async with FakeAirCaps(["First turn.", "And more."], finalize_delay=0.3) as fake:
+        stt = AirCapsLiveSTTService(api_key=KEY, base_url=fake.base_url)
+        update = STTUpdateSettingsFrame(delta=_settings(language=Language.ES))
+        frames = [
+            VADUserStartedSpeakingFrame(start_secs=0.2, timestamp=time.time()),
+            *_speech(),
+            VADUserStoppedSpeakingFrame(stop_secs=0.2, timestamp=time.time()),
+            *_speech(),
+            UserStoppedSpeakingFrame(),
+            update,
+            SleepFrame(1.0),
+        ]
+        down, _ = await run_test(stt, frames_to_send=frames)
+
+    assert len(fake.sessions) == 2
+    assert _texts(down, TranscriptionFrame) == ["First turn.", "And more."]
+
+
+async def test_the_end_of_speech_during_a_settings_change_reaches_the_new_session():
+    # VAD reports the end of speech while the old session is still transcribing: the
+    # finalize goes to the new session, after the audio held for it
+    async with FakeAirCaps(["Part one", "part two."], finalize_delay=0.3) as fake:
+        stt = AirCapsLiveSTTService(api_key=KEY, base_url=fake.base_url)
+        update = STTUpdateSettingsFrame(delta=_settings(language=Language.ES))
+        frames = [
+            *_speech(),
+            SleepFrame(0.1),
+            update,
+            SleepFrame(0.05),
+            *_speech(),
+            VADUserStoppedSpeakingFrame(stop_secs=0.2, timestamp=time.time()),
+            SleepFrame(0.8),
+        ]
+        down, _ = await run_test(stt, frames_to_send=frames)
+
+    assert [s["controls"][0] for s in fake.sessions] == ["finalize", "finalize"]
+    finals = [(f.text, f.language) for f in down if type(f) is TranscriptionFrame]
+    assert finals == [("Part one", Language.EN), ("part two.", Language.ES)]
 
 
 async def test_a_refused_settings_update_keeps_the_session():

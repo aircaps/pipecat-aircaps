@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-08
+
+### Fixed
+
+- A settings update no longer loses words: before the new session opens, the old one transcribes all the audio it
+  has heard (every `finalize` sent on it gets its final, waited for up to 1 s). Before, words it had heard but not yet
+  transcribed were lost.
+- Transcripts keep the language of the session they come from: after an update, words from the old session are no
+  longer labelled with the new language.
+- The endpoint lookup and the start message always name the same language, even when settings change while the
+  session connects.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added

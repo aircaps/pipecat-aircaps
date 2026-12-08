@@ -6,16 +6,19 @@
 
 """AirCaps Live 1 speech-to-text service for Pipecat.
 
-AirCaps Live 1 (``aircaps-live-1``) is a low-latency English streaming
-speech-to-text model for voice agents. Audio streams over a WebSocket and the
-transcript comes back as the user speaks. Turns end one of two ways: Pipecat's
-VAD reports that the user stopped speaking and the service asks for the final
-transcript at once, or, with ``end_of_turn=True``, the model detects the end of
-the turn itself.
+AirCaps Live 1 (``aircaps-live-1``) is a low-latency streaming speech-to-text
+model for voice agents: English, Spanish, French, German, Portuguese, Hindi,
+Japanese, Korean and Chinese, or automatic detection across them with
+code-switching. Audio streams over a WebSocket and the transcript comes back as
+the user speaks. Turns end one of two ways: Pipecat's VAD reports that the user
+stopped speaking and the service asks for the final transcript at once, or, with
+``end_of_turn=True``, the model detects the end of the turn itself.
 """
 
 import asyncio
+import copy
 import json
+from collections import Counter
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -55,8 +58,18 @@ _SAMPLE_RATE = 16000
 # while the STT is muted), so an idle connection is pinged before then.
 _KEEPALIVE_TIMEOUT = 20.0
 
-# Punctuation that can close the previous turn's text after it was final.
-_LEADING_PUNCTUATION = " .,!?;:"
+# Punctuation that can close the previous turn's text after it was final
+# (Latin, CJK full-width and Devanagari marks).
+_LEADING_PUNCTUATION = " .,!?;:\u3002\uff01\uff1f\u3001\uff0c\uff1b\uff1a\uff0e\u0964\u0965"
+
+# The languages AirCaps Live 1 transcribes. English goes to the English engine;
+# the others, and automatic detection ("auto"), to the multilingual engine.
+LIVE1_LANGUAGES = ("en", "es", "fr", "de", "pt", "hi", "ja", "ko", "zh")
+# Key terms: the API's limits for one session.
+MAX_KEYTERMS = 60
+MAX_KEYTERM_LENGTH = 100
+# Labels in token_languages that name no language.
+_NO_LANGUAGE = ("neutral", "?")
 
 # End-of-turn settings that override single values of the mode.
 _END_OF_TURN_OVERRIDES = (
@@ -91,7 +104,17 @@ class AirCapsLiveSTTSettings(STTSettings):
 
     Parameters:
         model: The AirCaps AI model id. Defaults to ``"aircaps-live-1"``.
-        language: Transcription language. AirCaps Live 1 transcribes English.
+        language: The language of the audio: a ``Language`` (or code) for
+            English, Spanish, French, German, Portuguese, Hindi, Japanese,
+            Korean or Chinese, or None (or ``"auto"``) to detect it, including
+            changes of language mid-sentence. Defaults to ``Language.EN``.
+        keyterms: Words or phrases to bias recognition toward, such as names,
+            brands and product terms: up to 60, each up to 100 characters.
+            None or an empty list: none.
+        smart_format: Written forms for money, numbers and times in final
+            transcripts ("$25.50"). Experimental, English only. Defaults to False.
+        background_suppression: Leave background voices (a television, people
+            nearby) out of the transcript. Defaults to True.
         end_of_turn_mode: How the model trades speed for certainty when it
             detects the end of a turn: ``"min_latency"``, ``"balanced"`` (the
             default) or ``"max_accuracy"``. Used only with ``end_of_turn=True``.
@@ -114,6 +137,92 @@ class AirCapsLiveSTTSettings(STTSettings):
     min_turn_silence_ms: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     max_turn_silence_ms: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     vad_threshold: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    keyterms: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    smart_format: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    background_suppression: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+
+
+def language_code(language: Language | str | None) -> str:
+    """The AirCaps language code for a Pipecat language: ``"en"``, ``"es"``, ...
+
+    None, ``"auto"`` and ``"multi"`` mean automatic detection (``"auto"``).
+    Regional variants map to their language (``Language.ES_MX`` -> ``"es"``).
+
+    Raises:
+        ValueError: The language is not one AirCaps Live 1 transcribes.
+    """
+    if language is None:
+        return "auto"
+    value = str(language.value if isinstance(language, Language) else language).strip()
+    if value.lower() in ("auto", "multi"):
+        return "auto"
+    base = value.replace("_", "-").split("-")[0].lower()
+    if base not in LIVE1_LANGUAGES:
+        supported = ", ".join(f'"{code}"' for code in LIVE1_LANGUAGES)
+        raise ValueError(
+            f"AirCaps Live 1 does not transcribe language {value!r}; "
+            f'supported: {supported}, or None / "auto" to detect it'
+        )
+    return base
+
+
+def clean_keyterms(keyterms: list[str] | None) -> list[str]:
+    """The key terms as the API takes them: whitespace collapsed, duplicates dropped.
+
+    Raises:
+        ValueError: More than 60 terms, or a term that is empty, longer than 100
+            characters, or contains a line break or chat-control marker.
+    """
+    terms: list[str] = []
+    for term in keyterms or []:
+        if not isinstance(term, str):
+            raise ValueError(f"key terms must be strings, not {type(term).__name__}")
+        if "\n" in term or "\r" in term or "<|" in term or "|>" in term:
+            raise ValueError(f"key term {term!r} contains a line break or a chat-control marker")
+        text = " ".join(term.split())
+        if not text:
+            raise ValueError("key terms must not be empty")
+        if len(text) > MAX_KEYTERM_LENGTH:
+            raise ValueError(
+                f"key term {text[:20]!r}... is longer than {MAX_KEYTERM_LENGTH} characters"
+            )
+        if text not in terms:
+            terms.append(text)
+    if len(terms) > MAX_KEYTERMS:
+        raise ValueError(f"AirCaps Live 1 takes up to {MAX_KEYTERMS} key terms, not {len(terms)}")
+    return terms
+
+
+def dominant_language(token_languages: Any) -> Language | None:
+    """The language most of a final's tokens are in, from its ``token_languages``.
+
+    Each entry is ``[token, language, probability]``; tokens labelled
+    ``"neutral"`` (numbers, names) or ``"?"`` are not counted.
+    """
+    if not isinstance(token_languages, list):
+        return None
+    counts = Counter(
+        entry[1]
+        for entry in token_languages
+        if isinstance(entry, (list, tuple))
+        and len(entry) == 3
+        and isinstance(entry[1], str)
+        and entry[1] not in _NO_LANGUAGE
+    )
+    for label, _ in counts.most_common():
+        try:
+            return Language(label)
+        except ValueError:
+            continue
+    return None
+
+
+def _check_session_settings(settings: AirCapsLiveSTTSettings) -> None:
+    """Raise ValueError for settings the API would refuse at session start."""
+    language = language_code(settings.language if is_given(settings.language) else Language.EN)
+    clean_keyterms(settings.keyterms if is_given(settings.keyterms) else None)
+    if is_given(settings.smart_format) and settings.smart_format and language != "en":
+        raise ValueError("smart_format is experimental and English only: set language to English")
 
 
 class AirCapsLiveSTTService(WebsocketSTTService):
@@ -180,9 +289,14 @@ class AirCapsLiveSTTService(WebsocketSTTService):
             min_turn_silence_ms=None,
             max_turn_silence_ms=None,
             vad_threshold=None,
+            keyterms=None,
+            smart_format=False,
+            background_suppression=True,
         )
         if settings is not None:
             default_settings.apply_update(settings)
+        # Refuse an unsupported language or option now, not at the first connection.
+        _check_session_settings(default_settings)
 
         super().__init__(
             sample_rate=sample_rate,
@@ -208,6 +322,9 @@ class AirCapsLiveSTTService(WebsocketSTTService):
         self._last_interim = ""
         self._missed_speech_task: asyncio.Task | None = None
         self._received_nonzero_audio = False
+        # With automatic detection: the language of the latest final, for the
+        # frames that follow it until the next final says otherwise.
+        self._detected_language: Language | None = None
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -315,6 +432,14 @@ class AirCapsLiveSTTService(WebsocketSTTService):
         Returns:
             Dict mapping changed field names to their previous values.
         """
+        updated = copy.deepcopy(self._settings)
+        updated.apply_update(delta)
+        try:
+            _check_session_settings(updated)
+        except ValueError as e:
+            # The session keeps its current settings.
+            await self.push_error(error_msg=f"AirCaps AI settings not applied: {e}", exception=e)
+            return {}
         changed = await super()._update_settings(delta)
         if changed:
             await self._request_reconnect()
@@ -384,7 +509,9 @@ class AirCapsLiveSTTService(WebsocketSTTService):
         async with aiohttp.ClientSession() as session:
             async with session.get(
                 f"{self._base_url}/v1/realtime/endpoint",
-                params={"model": str(self._settings.model)},
+                # The lookup and the session must name the same language: it
+                # decides which engine (English or multilingual) answers.
+                params={"model": str(self._settings.model), "language": self._language_code()},
                 headers={"Authorization": f"Bearer {self._api_key}"},
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as response:
@@ -401,6 +528,29 @@ class AirCapsLiveSTTService(WebsocketSTTService):
                     )
                 return body["websocket_url"]
 
+    def _setting(self, name: str) -> Any:
+        value = getattr(self._settings, name)
+        return value if is_given(value) else None
+
+    def _language_code(self) -> str:
+        language = self._settings.language
+        return language_code(language if is_given(language) else Language.EN)
+
+    def _transcript_language(self, data: dict | None) -> Language | None:
+        """The language to report on a transcript.
+
+        The session's language; with automatic detection, the latest final's
+        (most of its tokens' labels), None until a final says.
+        """
+        code = self._language_code()
+        if code != "auto":
+            return Language(code)
+        if data is not None and data.get("is_final"):
+            self._detected_language = dominant_language(data.get("token_languages")) or (
+                self._detected_language
+            )
+        return self._detected_language
+
     async def _start_session(self, websocket):
         """Send the start message and wait until the session is ready for audio."""
         start = {
@@ -409,7 +559,15 @@ class AirCapsLiveSTTService(WebsocketSTTService):
             "encoding": "pcm_s16le",
             "sample_rate": _SAMPLE_RATE,
             "channels": 1,
+            "language": self._language_code(),
         }
+        keyterms = clean_keyterms(self._setting("keyterms"))
+        if keyterms:
+            start["keyterms"] = keyterms
+        if self._setting("smart_format"):
+            start["smart_format"] = True
+        if self._setting("background_suppression") is False:  # on unless turned off
+            start["background_suppression"] = False
         if self._end_of_turn:
             start.update(end_of_turn=True, end_of_turn_mode=self._settings.end_of_turn_mode)
             for name in _END_OF_TURN_OVERRIDES:
@@ -519,7 +677,7 @@ class AirCapsLiveSTTService(WebsocketSTTService):
         # more ("evening" becomes "evening. Actually ..."): that punctuation
         # belongs to the previous turn, not this one.
         turn = self._text[self._final_length :].lstrip(_LEADING_PUNCTUATION).strip()
-        language = Language.EN
+        language = self._transcript_language(data)
 
         # Text that is only punctuation is not speech: the model can add "?" to
         # the end of the previous turn after its final. Pushed as a transcript,
@@ -580,14 +738,15 @@ class AirCapsLiveSTTService(WebsocketSTTService):
         # Report usage before the transcription frame so tracing can attach it
         # to the STT span the frame closes.
         await self.emit_stt_usage_metrics()
+        language = self._transcript_language(data)
         await self.push_frame(
             TranscriptionFrame(
                 turn,
                 self._user_id,
                 time_now_iso8601(),
-                Language.EN,
+                language,
                 result=data,
                 finalized=finalized,
             )
         )
-        await self._handle_transcription(turn, True, Language.EN)
+        await self._handle_transcription(turn, True, language)

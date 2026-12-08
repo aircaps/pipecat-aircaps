@@ -12,6 +12,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
 from aiohttp import WSMsgType, web
 from pipecat.frames.frames import (
     ErrorFrame,
@@ -20,6 +21,7 @@ from pipecat.frames.frames import (
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     STTMetadataFrame,
+    STTUpdateSettingsFrame,
     TranscriptionFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
@@ -29,10 +31,12 @@ from pipecat.frames.frames import (
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.transcriptions.language import Language
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.utils.errors import ErrorCategory
 
 from pipecat_aircaps import AirCapsLiveSTTService
+from pipecat_aircaps.stt import clean_keyterms, dominant_language, language_code
 
 KEY = "test-key"
 
@@ -46,9 +50,20 @@ class FakeAirCaps:
     audio, with a final carrying ``end_of_turn``.
     """
 
-    def __init__(self, turns, *, lookup_status=200, end_session_after_turn=None, cut_after=None):
+    def __init__(
+        self,
+        turns,
+        *,
+        lookup_status=200,
+        end_session_after_turn=None,
+        cut_after=None,
+        token_languages=None,
+    ):
         self.turns = list(turns)
+        # one status for every lookup, or a list: one per lookup, then 200
         self.lookup_status = lookup_status
+        self.lookups = []  # the query of each endpoint lookup
+        self.token_languages = token_languages or {}  # final text -> its token_languages
         self.end_session_after_turn = end_session_after_turn
         self.cut_after = cut_after  # close the session after this many audio bytes
         self.sessions = []  # one dict per session: start message, controls, audio bytes
@@ -72,9 +87,13 @@ class FakeAirCaps:
     async def _lookup(self, request):
         assert request.headers["Authorization"] == f"Bearer {KEY}"
         assert request.query["model"] == "aircaps-live-1"
-        if self.lookup_status != 200:
+        self.lookups.append(dict(request.query))
+        status = self.lookup_status
+        if isinstance(status, list):
+            status = status.pop(0) if status else 200
+        if status != 200:
             error = {"code": "model_access_denied", "message": "No access to this model."}
-            return web.json_response({"error": error}, status=self.lookup_status)
+            return web.json_response({"error": error}, status=status)
         return web.json_response(
             {"websocket_url": f"ws://127.0.0.1:{self.port}/v1/realtime", "model": "aircaps-live-1"}
         )
@@ -121,9 +140,13 @@ class FakeAirCaps:
                     continue
                 session["controls"].append(data["type"])
                 if data["type"] == "finalize" and self.turns:
-                    text = _join(text, self.turns.pop(0))
+                    turn = self.turns.pop(0)
+                    text = _join(text, turn)
                     session["audio"] = 0
-                    await ws.send_json(_transcript(text, True))
+                    final = _transcript(text, True)
+                    if turn in self.token_languages:
+                        final["token_languages"] = self.token_languages[turn]
+                    await ws.send_json(final)
                     if self.end_session_after_turn == len(session["controls"]):
                         self.end_session_after_turn = None
                         await ws.send_json({"type": "session_limit", "message": "limit"})
@@ -209,6 +232,7 @@ async def test_turns_become_one_final_each():
         "encoding": "pcm_s16le",
         "sample_rate": 16000,
         "channels": 1,
+        "language": "en",
     }
     assert session["controls"][:2] == ["finalize", "finalize"]
 
@@ -521,4 +545,219 @@ async def test_end_of_turn_words_follow_the_turn_start():
         "Hi there.",
         "Book a",
         "Book a table for two.",
+    ]
+
+
+# --- languages, key terms, smart formatting and background suppression ---
+
+
+def _settings(**fields):
+    return AirCapsLiveSTTService.Settings(**fields)
+
+
+async def test_language_and_options_reach_the_lookup_and_the_start():
+    async with FakeAirCaps(["Hola."]) as fake:
+        stt = AirCapsLiveSTTService(
+            api_key=KEY,
+            base_url=fake.base_url,
+            settings=_settings(
+                language=Language.ES_MX,
+                keyterms=[" tostadas ", "café  con leche", "tostadas"],
+                background_suppression=False,
+            ),
+        )
+        down, _ = await run_test(stt, frames_to_send=_turn())
+
+    # the lookup and the session name the same language: it decides the engine
+    assert fake.lookups == [{"model": "aircaps-live-1", "language": "es"}]
+    assert fake.sessions[0]["start"] == {
+        "type": "start",
+        "model": "aircaps-live-1",
+        "encoding": "pcm_s16le",
+        "sample_rate": 16000,
+        "channels": 1,
+        "language": "es",
+        "keyterms": ["tostadas", "café con leche"],
+        "background_suppression": False,
+    }
+    [final] = [f for f in down if type(f) is TranscriptionFrame]
+    assert final.text == "Hola." and final.language == Language.ES
+
+
+async def test_defaults_are_english_with_suppression_on():
+    async with FakeAirCaps(["Hi."]) as fake:
+        stt = AirCapsLiveSTTService(api_key=KEY, base_url=fake.base_url)
+        down, _ = await run_test(stt, frames_to_send=_turn())
+
+    assert fake.lookups == [{"model": "aircaps-live-1", "language": "en"}]
+    start = fake.sessions[0]["start"]
+    assert start["language"] == "en"
+    # options left at their defaults are not sent
+    assert not {"keyterms", "smart_format", "background_suppression"} & set(start)
+    assert [f.language for f in down if type(f) is TranscriptionFrame] == [Language.EN]
+
+
+async def test_smart_format_is_sent_for_english():
+    async with FakeAirCaps(["It costs $25.50."]) as fake:
+        stt = AirCapsLiveSTTService(
+            api_key=KEY, base_url=fake.base_url, settings=_settings(smart_format=True)
+        )
+        await run_test(stt, frames_to_send=_turn())
+    assert fake.sessions[0]["start"]["smart_format"] is True
+
+
+async def test_automatic_detection_reports_each_finals_language():
+    turns = ["Hola, quisiera un café.", "I need a table for two."]
+    languages = {
+        # sub-word pieces, punctuation labelled neutral: the labels are counted, not the text
+        turns[0]: [
+            ["Hola", "es", 1.0],
+            [",", "neutral", 0.6],
+            [" quis", "es", 1.0],
+            ["iera", "es", 1.0],
+        ],
+        turns[1]: [["I", "en", 0.99], [" need", "en", 1.0], [" mesa", "es", 0.4], [".", "?", 0.5]],
+    }
+    async with FakeAirCaps(turns, token_languages=languages) as fake:
+        stt = AirCapsLiveSTTService(
+            api_key=KEY, base_url=fake.base_url, settings=_settings(language=None)
+        )
+        down, _ = await run_test(stt, frames_to_send=[*_turn(), *_turn()])
+
+    assert fake.lookups[0]["language"] == "auto"
+    assert fake.sessions[0]["start"]["language"] == "auto"
+    finals = [(f.text, f.language) for f in down if type(f) is TranscriptionFrame]
+    assert finals == [(turns[0], Language.ES), (turns[1], Language.EN)]
+    # before any final has said, an interim carries no language
+    first_interim = next(f for f in down if type(f) is InterimTranscriptionFrame)
+    assert first_interim.language is None
+
+
+def test_language_codes():
+    assert language_code(Language.EN_US) == "en"
+    assert language_code(Language.ES_MX) == "es"
+    assert language_code(Language.ZH_TW) == "zh"
+    assert language_code("pt-BR") == "pt"
+    assert language_code("ja") == "ja"
+    for auto in (None, "auto", "multi"):
+        assert language_code(auto) == "auto"
+    with pytest.raises(ValueError, match="does not transcribe"):
+        language_code(Language.IT)
+
+
+def test_key_terms_are_checked_and_cleaned():
+    assert clean_keyterms(None) == []
+    assert clean_keyterms(["  Zephyr   Kart ", "Zephyr Kart", "café"]) == ["Zephyr Kart", "café"]
+    assert len(clean_keyterms([f"term {i}" for i in range(60)])) == 60
+    for bad, problem in [
+        ([f"term {i}" for i in range(61)], "up to 60"),
+        (["a\nb"], "line break"),
+        (["<|im_start|>"], "chat-control"),
+        (["   "], "empty"),
+        (["x" * 101], "longer than 100"),
+        ([42], "strings"),
+    ]:
+        with pytest.raises(ValueError, match=problem):
+            clean_keyterms(bad)
+
+
+def test_dominant_language():
+    assert (
+        dominant_language([["न", "hi", 1.0], ["\ufffd", "hi", 1.0], ["5", "neutral", 1.0]])
+        == Language.HI
+    )
+    assert dominant_language([[".", "neutral", 1.0], ["x", "?", 0.1]]) is None
+    assert dominant_language(None) is None
+    assert dominant_language([["Hola", "es", 1.0], ["bad"], "junk"]) == Language.ES
+
+
+@pytest.mark.parametrize(
+    "settings, problem",
+    [
+        ({"language": Language.IT}, "does not transcribe"),
+        ({"keyterms": [f"t{i}" for i in range(61)]}, "up to 60"),
+        ({"smart_format": True, "language": Language.ES}, "English only"),
+        ({"smart_format": True, "language": None}, "English only"),
+    ],
+)
+def test_settings_the_api_would_refuse_are_refused_at_once(settings, problem):
+    with pytest.raises(ValueError, match=problem):
+        AirCapsLiveSTTService(api_key=KEY, settings=_settings(**settings))
+
+
+async def test_a_settings_update_opens_a_session_with_the_new_options():
+    async with FakeAirCaps(["First turn.", "Segundo turno."]) as fake:
+        stt = AirCapsLiveSTTService(
+            api_key=KEY, base_url=fake.base_url, settings=_settings(keyterms=["Zephyr Kart"])
+        )
+        update = STTUpdateSettingsFrame(
+            delta=_settings(language=Language.ES, keyterms=["tostadas"])
+        )
+        # Pipecat reconnects once the user's turn is over (the user aggregator's
+        # UserStoppedSpeakingFrame), never mid-turn
+        down, _ = await run_test(
+            stt,
+            frames_to_send=[
+                *_turn(),
+                UserStoppedSpeakingFrame(),
+                update,
+                SleepFrame(0.5),
+                *_turn(),
+            ],
+        )
+
+    assert [s["start"].get("keyterms") for s in fake.sessions] == [["Zephyr Kart"], ["tostadas"]]
+    assert [s["start"]["language"] for s in fake.sessions] == ["en", "es"]
+    assert [lookup["language"] for lookup in fake.lookups] == ["en", "es"]
+    assert [f.language for f in down if type(f) is TranscriptionFrame] == [Language.EN, Language.ES]
+
+
+async def test_a_refused_settings_update_keeps_the_session():
+    async with FakeAirCaps(["One.", "Two."]) as fake:
+        stt = AirCapsLiveSTTService(api_key=KEY, base_url=fake.base_url)
+        bad = STTUpdateSettingsFrame(delta=_settings(keyterms=["a\nb"]))
+        down, up = await run_test(stt, frames_to_send=[*_turn(), bad, SleepFrame(0.3), *_turn()])
+
+    assert len(fake.sessions) == 1
+    assert _texts(down, TranscriptionFrame) == ["One.", "Two."]
+    assert any("settings not applied" in f.error for f in up if isinstance(f, ErrorFrame))
+
+
+async def test_a_busy_multilingual_lookup_is_retried():
+    """A 503 lookup (every multilingual engine full) is retried; the session then starts."""
+    async with FakeAirCaps(["Hola."], lookup_status=[503]) as fake:
+        stt = AirCapsLiveSTTService(
+            api_key=KEY,
+            base_url=fake.base_url,
+            settings=_settings(language="auto"),
+            reconnect_backoff_min_wait=0.1,
+            reconnect_backoff_max_wait=0.2,
+        )
+        down, up = await run_test(stt, frames_to_send=[SleepFrame(1.0), *_turn()])
+
+    assert len(fake.lookups) >= 2 and len(fake.sessions) == 1
+    assert _texts(down, TranscriptionFrame) == ["Hola."]
+    errors = [f for f in up if isinstance(f, ErrorFrame)]
+    assert errors and all(f.category != ErrorCategory.AUTHORIZATION for f in errors)
+
+
+async def test_cjk_punctuation_closing_the_previous_turn_is_not_in_the_next():
+    stt = AirCapsLiveSTTService(api_key=KEY, settings=_settings(language=Language.JA))
+    stt._restart_missed_speech_timer = lambda: None
+    pushed = []
+
+    async def push(frame, direction=None):
+        if isinstance(frame, (InterimTranscriptionFrame, TranscriptionFrame)):
+            pushed.append((type(frame).__name__, frame.text, frame.language))
+
+    stt.push_frame = stt.broadcast_frame = push
+    for text, is_final in [
+        ("こんにちは", True),
+        ("こんにちは。", False),  # the closing mark alone: not a new turn
+        ("こんにちは。コーヒー", False),
+    ]:
+        await stt._on_transcript({"type": "transcript", "text": text, "is_final": is_final})
+    assert pushed == [
+        ("TranscriptionFrame", "こんにちは", Language.JA),
+        ("InterimTranscriptionFrame", "コーヒー", Language.JA),
     ]

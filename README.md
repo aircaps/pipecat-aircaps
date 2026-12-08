@@ -5,8 +5,9 @@
 
 [AirCaps AI](https://aircaps.ai) speech-to-text for [Pipecat](https://github.com/pipecat-ai/pipecat).
 
-`AirCapsLiveSTTService` streams the user's audio to **AirCaps Live 1** (`aircaps-live-1`), a low-latency English
-speech-to-text model built for voice agents. It pushes interim transcripts while the user speaks, and when VAD
+`AirCapsLiveSTTService` streams the user's audio to **AirCaps Live 1** (`aircaps-live-1`), a low-latency
+speech-to-text model built for voice agents: English, Spanish, French, German, Portuguese, Hindi, Japanese, Korean and
+Chinese, or automatic detection across them, including changes of language mid-sentence. It pushes interim transcripts while the user speaks, and when VAD
 reports the end of speech it asks for the turn's final transcript at once. It can also let the model decide when each
 turn ends (`end_of_turn=True`).
 
@@ -63,13 +64,13 @@ provides when it has a VAD analyzer (`LLMUserAggregatorParams(vad_analyzer=Siler
 | `sample_rate` | pipeline input rate | Input audio rate. Audio is resampled to 16 kHz before it is sent |
 | `end_of_turn` | `False` | Let the model detect the end of each turn (see below) |
 | `should_interrupt` | `True` | With `end_of_turn`: whether a new user turn interrupts the bot |
-| `settings` | `model="aircaps-live-1"`, `language=Language.EN`, `end_of_turn_mode="balanced"` | `AirCapsLiveSTTService.Settings(...)` |
+| `settings` | `model="aircaps-live-1"`, `language=Language.EN`, `end_of_turn_mode="balanced"` | `AirCapsLiveSTTService.Settings(...)`: language, key terms, formatting, background voices, end of turn (below) |
 | `ttfs_p99_latency` | `0.25` | P99 seconds from end of speech to final transcript, for Pipecat's turn timing. Measure your own with [stt-benchmark](https://github.com/pipecat-ai/stt-benchmark) |
 
 How it works:
 
-- Before each connection the service asks `GET /v1/realtime/endpoint?model=aircaps-live-1` where to connect, then
-  opens that WebSocket, so audio goes straight to the model.
+- Before each connection the service asks `GET /v1/realtime/endpoint?model=aircaps-live-1&language=...` where to
+  connect, then opens that WebSocket with the same language, so audio goes straight to the engine for it.
 - On `VADUserStoppedSpeakingFrame` it sends `finalize`; the final transcript of the turn comes back as one
   `TranscriptionFrame`, marked finalized, and Pipecat reports STT TTFB from it.
 - If words arrive that VAD did not hear (a short or quiet word), the service asks for their final itself one second
@@ -111,7 +112,33 @@ settings = AirCapsLiveSTTService.Settings(end_of_turn_mode="balanced", min_turn_
 
 All of them can be changed with `STTUpdateSettingsFrame`; the session reopens to apply them.
 
-Not supported by AirCaps Live 1: languages other than English, key terms, speaker labels.
+## Languages, key terms and formatting
+
+```python
+from pipecat.transcriptions.language import Language
+
+stt = AirCapsLiveSTTService(
+    api_key=os.environ["AIRCAPS_API_KEY"],
+    settings=AirCapsLiveSTTService.Settings(
+        language=Language.ES,  # or None to detect the language
+        keyterms=["tostadas", "café con leche"],
+    ),
+)
+```
+
+| Setting | Default | |
+| --- | --- | --- |
+| `language` | `Language.EN` | English, Spanish, French, German, Portuguese, Hindi, Japanese, Korean or Chinese; regional variants (`Language.ES_MX`) count as their language. `None` (or `"auto"`) detects it, including changes of language mid-sentence |
+| `keyterms` | none | Up to 60 words or phrases to bias recognition toward (names, brands, product terms), each up to 100 characters |
+| `smart_format` | `False` | Written forms for money, numbers and times ("$25.50"). Experimental, English only |
+| `background_suppression` | `True` | Leave background voices (a television, people nearby) out of the transcript |
+
+Each `TranscriptionFrame` carries its language: the session's, or with detection, the language most of the final's
+words are in. The final's per-word languages are in `frame.result["token_languages"]`. A language, key-term list or
+combination the API would refuse raises `ValueError` when the service is created; a refused `STTUpdateSettingsFrame`
+is reported as an error and the session keeps its settings.
+
+Not supported by AirCaps Live 1: speaker labels.
 
 ## Running the example
 

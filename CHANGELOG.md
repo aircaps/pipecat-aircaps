@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
+### Added
+
+- Languages: `Settings.language` now reaches AirCaps Live 1. English (the default), Spanish, French, German,
+  Portuguese, Hindi, Japanese, Korean and Chinese; regional variants map to their language; `None` or `"auto"`
+  detects the language, including code-switching. The endpoint lookup names the same language as the session, so the
+  session reaches the engine for it.
+- `Settings.keyterms` (up to 60, each up to 100 characters), `Settings.smart_format` (experimental, English only) and
+  `Settings.background_suppression` (on by default).
+- Each `TranscriptionFrame` carries its language: the session's, or with detection the final's dominant language
+  (from its `token_languages`, which stay available in `frame.result`).
+
+### Changed
+
+- Settings the API would refuse (an unsupported language, too many or invalid key terms, `smart_format` outside
+  English) raise `ValueError` at construction; a refused settings update is reported and the session keeps its
+  settings.
+- The closing punctuation of the previous turn is also recognised in Japanese, Chinese and Hindi text.
+
 ## [0.1.2] - 2026-12-07
 
 ### Fixed

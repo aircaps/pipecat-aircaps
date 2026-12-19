@@ -131,7 +131,7 @@ stt = AirCapsLiveSTTService(
 | `language` | `Language.EN` | English, Spanish, French, German, Portuguese, Hindi, Japanese, Korean or Chinese; regional variants (`Language.ES_MX`) count as their language. `None` (or `"auto"`) detects it, including changes of language mid-sentence |
 | `keyterms` | none | Up to 60 words or phrases to bias recognition toward (names, brands, product terms), each up to 100 characters |
 | `smart_format` | `False` | Written forms for money, numbers and times ("$25.50"). Experimental, English only |
-| `background_suppression` | `True` | Leave background voices (a television, people nearby) out of the transcript |
+| `background_suppression` | `None` | Use the API default (off). Set `True` to suppress background voices or `False` to keep them. |
 
 Each `TranscriptionFrame` carries its language: the session's, or with detection, the language most of the final's
 words are in. The final's per-word languages are in `frame.result["token_languages"]`. A language, key-term list or

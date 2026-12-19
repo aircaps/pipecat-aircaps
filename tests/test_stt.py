@@ -9,6 +9,7 @@
 import asyncio
 import json
 import time
+from importlib.metadata import version
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -89,6 +90,8 @@ class FakeAirCaps:
 
     async def _lookup(self, request):
         assert request.headers["Authorization"] == f"Bearer {KEY}"
+        assert request.headers["X-AirCaps-Client"] == "pipecat"
+        assert request.headers["X-AirCaps-Client-Version"] == version("pipecat-aircaps")
         assert request.query["model"] == "aircaps-live-1"
         self.lookups.append(dict(request.query))
         status = self.lookup_status
@@ -103,6 +106,8 @@ class FakeAirCaps:
 
     async def _session(self, request):
         assert request.headers["Authorization"] == f"Bearer {KEY}"
+        assert request.headers["X-AirCaps-Client"] == "pipecat"
+        assert request.headers["X-AirCaps-Client-Version"] == version("pipecat-aircaps")
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         session = {"start": None, "controls": [], "audio": 0}
@@ -589,7 +594,7 @@ async def test_language_and_options_reach_the_lookup_and_the_start():
     assert final.text == "Hola." and final.language == Language.ES
 
 
-async def test_defaults_are_english_with_suppression_on():
+async def test_defaults_are_english_and_inherit_suppression():
     async with FakeAirCaps(["Hi."]) as fake:
         stt = AirCapsLiveSTTService(api_key=KEY, base_url=fake.base_url)
         down, _ = await run_test(stt, frames_to_send=_turn())
@@ -600,6 +605,40 @@ async def test_defaults_are_english_with_suppression_on():
     # options left at their defaults are not sent
     assert not {"keyterms", "smart_format", "background_suppression"} & set(start)
     assert [f.language for f in down if type(f) is TranscriptionFrame] == [Language.EN]
+
+
+async def test_explicit_suppression_on_reaches_the_gateway():
+    async with FakeAirCaps(["Hi."]) as fake:
+        stt = AirCapsLiveSTTService(
+            api_key=KEY, base_url=fake.base_url, settings=_settings(background_suppression=True)
+        )
+        await run_test(stt, frames_to_send=_turn())
+    assert fake.sessions[0]["start"]["background_suppression"] is True
+
+
+@pytest.mark.parametrize("value", [False, None])
+async def test_reconnect_can_disable_or_reset_suppression(value):
+    async with FakeAirCaps(["First.", "Second."]) as fake:
+        stt = AirCapsLiveSTTService(
+            api_key=KEY, base_url=fake.base_url, settings=_settings(background_suppression=True)
+        )
+        update = STTUpdateSettingsFrame(delta=_settings(background_suppression=value))
+        await run_test(
+            stt,
+            frames_to_send=[
+                *_turn(),
+                UserStoppedSpeakingFrame(),
+                update,
+                SleepFrame(0.5),
+                *_turn(),
+            ],
+        )
+    first, second = fake.sessions
+    assert first["start"]["background_suppression"] is True
+    if value is None:
+        assert "background_suppression" not in second["start"]
+    else:
+        assert second["start"]["background_suppression"] is False
 
 
 async def test_smart_format_is_sent_for_english():
@@ -679,6 +718,7 @@ def test_dominant_language():
 @pytest.mark.parametrize(
     "settings, problem",
     [
+        ({"background_suppression": "false"}, "background_suppression"),
         ({"language": Language.IT}, "does not transcribe"),
         ({"keyterms": [f"t{i}" for i in range(61)]}, "up to 60"),
         ({"smart_format": True, "language": Language.ES}, "English only"),

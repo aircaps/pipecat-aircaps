@@ -21,6 +21,7 @@ import json
 from collections import Counter
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Literal
 
 import aiohttp
@@ -104,6 +105,13 @@ class _LookupError(ConnectionError):
         self.status = status
 
 
+_CLIENT_HEADERS = {"X-AirCaps-Client": "pipecat"}
+try:
+    _CLIENT_HEADERS["X-AirCaps-Client-Version"] = version("pipecat-aircaps")
+except PackageNotFoundError:
+    pass
+
+
 @dataclass
 class AirCapsLiveSTTSettings(STTSettings):
     """Settings for AirCapsLiveSTTService.
@@ -120,7 +128,7 @@ class AirCapsLiveSTTSettings(STTSettings):
         smart_format: Written forms for money, numbers and times in final
             transcripts ("$25.50"). Experimental, English only. Defaults to False.
         background_suppression: Leave background voices (a television, people
-            nearby) out of the transcript. Defaults to True.
+            nearby) out of the transcript. None inherits the API default (off).
         end_of_turn_mode: How the model trades speed for certainty when it
             detects the end of a turn: ``"min_latency"``, ``"balanced"`` (the
             default) or ``"max_accuracy"``. Used only with ``end_of_turn=True``.
@@ -226,6 +234,9 @@ def dominant_language(token_languages: Any) -> Language | None:
 def _check_session_settings(settings: AirCapsLiveSTTSettings) -> None:
     """Raise ValueError for settings the API would refuse at session start."""
     language = language_code(settings.language if is_given(settings.language) else Language.EN)
+    suppression = settings.background_suppression
+    if is_given(suppression) and suppression is not None and not isinstance(suppression, bool):
+        raise ValueError("background_suppression must be True, False or None")
     clean_keyterms(settings.keyterms if is_given(settings.keyterms) else None)
     if is_given(settings.smart_format) and settings.smart_format and language != "en":
         raise ValueError("smart_format is experimental and English only: set language to English")
@@ -297,7 +308,7 @@ class AirCapsLiveSTTService(WebsocketSTTService):
             vad_threshold=None,
             keyterms=None,
             smart_format=False,
-            background_suppression=True,
+            background_suppression=None,
         )
         if settings is not None:
             default_settings.apply_update(settings)
@@ -516,7 +527,8 @@ class AirCapsLiveSTTService(WebsocketSTTService):
             logger.debug("Connecting to AirCaps Live 1 STT")
             url = await self._websocket_url(settings)
             websocket = await self._websocket_connect(
-                url, additional_headers={"Authorization": f"Bearer {self._api_key}"}
+                url,
+                additional_headers={**_CLIENT_HEADERS, "Authorization": f"Bearer {self._api_key}"},
             )
             try:
                 await self._start_session(websocket, settings)
@@ -561,7 +573,7 @@ class AirCapsLiveSTTService(WebsocketSTTService):
                 # The lookup and the session must name the same language: it
                 # decides which engine (English or multilingual) answers.
                 params={"model": str(settings.model), "language": self._language_code(settings)},
-                headers={"Authorization": f"Bearer {self._api_key}"},
+                headers={**_CLIENT_HEADERS, "Authorization": f"Bearer {self._api_key}"},
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as response:
                 body = await response.json(content_type=None)
@@ -617,8 +629,9 @@ class AirCapsLiveSTTService(WebsocketSTTService):
             start["keyterms"] = keyterms
         if self._setting(settings, "smart_format"):
             start["smart_format"] = True
-        if self._setting(settings, "background_suppression") is False:  # on unless turned off
-            start["background_suppression"] = False
+        suppression = self._setting(settings, "background_suppression")
+        if suppression is not None:
+            start["background_suppression"] = suppression
         if self._end_of_turn:
             start.update(end_of_turn=True, end_of_turn_mode=settings.end_of_turn_mode)
             for name in _END_OF_TURN_OVERRIDES:

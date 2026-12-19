@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-19
+
+### Fixed
+
+- Setting `background_suppression=True` now sends `true` to Live-1, including after reconnects.
+  Earlier releases omitted this value. Explicit `False` still sends `false`.
+
+### Changed
+
+- Leaving suppression unset or setting it to `None` inherits the [Live-1 default](https://aircaps.ai/docs/changelog), now off.
+- Endpoint discovery and WebSocket connections identify the Pipecat integration and its installed version.
+
 ## [0.2.1] - 2026-12-08
 
 ### Fixed
@@ -74,7 +86,10 @@ All notable changes to this project are documented here. The format follows
 
 Tested with Pipecat v1.16.0.
 
-[Unreleased]: https://github.com/aircaps/pipecat-aircaps/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/aircaps/pipecat-aircaps/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/aircaps/pipecat-aircaps/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/aircaps/pipecat-aircaps/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/aircaps/pipecat-aircaps/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/aircaps/pipecat-aircaps/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/aircaps/pipecat-aircaps/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/aircaps/pipecat-aircaps/releases/tag/v0.1.0
